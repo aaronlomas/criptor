@@ -23,6 +23,8 @@ allow = [
     "OpenSSL",
     "CDLA-Permissive-2.0",
     "GPL-3.0-only",
+    "blessing",
+    "WTFPL",
 ]
 confidence-threshold = 0.8
 
