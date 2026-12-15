@@ -111,9 +111,12 @@ impl CriptorClient {
         CriptorEngine::is_initialized(&self.db_path)
     }
 
-    /// Unlocks the vault and returns either `"totp_required"` or `"unlocked"`.
-    pub async fn unlock_vault(&self, password: SecretString) -> Result<String, String> {
-        let lock_file = self.app_data_dir().join(".vault_unlock_lock");
+    fn unlock_lock_file(&self) -> PathBuf {
+        self.app_data_dir().join(".vault_unlock_lock")
+    }
+
+    fn check_unlock_lockout(&self) -> Result<(), String> {
+        let lock_file = self.unlock_lock_file();
         let failed_unlock_str = std::fs::read_to_string(&lock_file)
             .ok()
             .and_then(|content| content.lines().next().map(|s| s.to_string()))
@@ -143,18 +146,43 @@ impl CriptorClient {
             }
         }
 
+        Ok(())
+    }
+
+    fn record_unlock_failure(&self) {
+        let lock_file = self.unlock_lock_file();
+        let failed_unlock_str = std::fs::read_to_string(&lock_file)
+            .ok()
+            .and_then(|content| content.lines().next().map(|s| s.to_string()))
+            .unwrap_or_else(|| "0:0".to_string());
+        let parts: Vec<&str> = failed_unlock_str.split(':').collect();
+        let failed_attempts = parts
+            .first()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let new_attempts = (failed_attempts + 1).to_string();
+        let _ = std::fs::write(&lock_file, format!("{}:{}", new_attempts, now));
+    }
+
+    fn clear_unlock_failure(&self) {
+        let _ = std::fs::remove_file(self.unlock_lock_file());
+    }
+
+    /// Unlocks the vault and returns either `"totp_required"` or `"unlocked"`.
+    pub async fn unlock_vault(&self, password: SecretString) -> Result<String, String> {
+        self.check_unlock_lockout()?;
+
         let engine = match CriptorEngine::unlock(&self.db_path, &password).await {
             Ok(e) => {
-                let _ = std::fs::remove_file(&lock_file);
+                self.clear_unlock_failure();
                 e
             }
             Err(e) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let new_attempts = (failed_attempts + 1).to_string();
-                let _ = std::fs::write(&lock_file, format!("{}:{}", new_attempts, now));
+                self.record_unlock_failure();
                 eprintln!("[SECURITY] Failed vault unlock attempt: {}", e);
                 return Err(e.to_string());
             }
@@ -194,12 +222,22 @@ impl CriptorClient {
     /// Verifies the master password without unlocking or replacing the active vault session.
     /// The temporary engine is dropped immediately after the check.
     pub async fn verify_master_password(&self, password: SecretString) -> Result<bool, String> {
+        self.check_unlock_lockout()?;
+
         match CriptorEngine::unlock(&self.db_path, &password).await {
             Ok(engine) => {
                 engine.close().await;
+                self.clear_unlock_failure();
                 Ok(true)
             }
-            Err(_) => Ok(false),
+            Err(e) => {
+                let err_str = e.to_string();
+                if err_str.contains("Remote session detected") {
+                    return Err(err_str);
+                }
+                self.record_unlock_failure();
+                Ok(false)
+            }
         }
     }
 
@@ -220,9 +258,18 @@ impl CriptorClient {
 
     /// Deletes the vault files if the password is correct.
     pub async fn delete_vault(&self, password: SecretString) -> Result<(), String> {
-        let engine = CriptorEngine::unlock(&self.db_path, &password)
-            .await
-            .map_err(|e| e.to_string())?;
+        self.check_unlock_lockout()?;
+
+        let engine = match CriptorEngine::unlock(&self.db_path, &password).await {
+            Ok(engine) => {
+                self.clear_unlock_failure();
+                engine
+            }
+            Err(e) => {
+                self.record_unlock_failure();
+                return Err(e.to_string());
+            }
+        };
         engine.close().await;
         self.lock_vault();
 
