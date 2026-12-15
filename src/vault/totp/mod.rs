@@ -207,6 +207,34 @@ impl CriptorEngine {
     pub async fn verify_totp_recovery(&self, input_code: &str) -> CriptorResult<bool> {
         self.check_unlocked()?;
 
+        // Rate limiting: check failed attempts (separate counter from TOTP code verification).
+        let failed_attempts_key = "totp_recovery_failed_attempts";
+        let last_fail_key = "totp_recovery_last_failed_attempt";
+        let failed_attempts_str = self
+            .get_preference(failed_attempts_key)
+            .await?
+            .unwrap_or_else(|| "0".to_string());
+        let failed_attempts: u32 = failed_attempts_str.parse().unwrap_or(0);
+
+        // Allow max 5 attempts, then require 5 minute cooldown.
+        if failed_attempts >= 5 {
+            if let Some(last_fail_ts) = self.get_preference(last_fail_key).await? {
+                if let Ok(ts) = last_fail_ts.parse::<i64>() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+
+                    if now - ts < 300 {
+                        return Err(CriptorError::Other(format!(
+                            "Demasiados intentos fallidos. Intenta en {} segundos.",
+                            300 - (now - ts)
+                        )));
+                    }
+                }
+            }
+        }
+
         // Retrieve codes from the dedicated table (current format).
         let rows = sqlx::query("SELECT id, code_cipher FROM totp_recovery_codes")
             .fetch_all(&self.db)
@@ -270,6 +298,11 @@ impl CriptorEngine {
                 .await?;
 
             tx.commit().await?;
+
+            // Clear rate-limit counters after successful recovery.
+            self.delete_preference(failed_attempts_key).await?;
+            self.delete_preference(last_fail_key).await?;
+
             self.log_audit(
                 crate::audit::AuditAction::TotpDisabled,
                 Some("recovery_code_used"),
@@ -278,6 +311,23 @@ impl CriptorEngine {
 
             Ok(true)
         } else {
+            // Increment failed attempts and log timestamp.
+            let new_attempts = (failed_attempts + 1).to_string();
+            self.set_preference(failed_attempts_key, &new_attempts)
+                .await?;
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.set_preference(last_fail_key, &now.to_string()).await?;
+
+            self.log_audit(
+                crate::audit::AuditAction::FailedLoginAttempt,
+                Some("totp_recovery"),
+            )
+            .await?;
+
             Ok(false)
         }
     }

@@ -111,6 +111,7 @@ impl CriptorClient {
         CriptorEngine::is_initialized(&self.db_path)
     }
 
+    /// Path to the local unlock rate-limit state file (defense-in-depth, not integrity-protected).
     fn unlock_lock_file(&self) -> PathBuf {
         self.app_data_dir().join(".vault_unlock_lock")
     }
@@ -166,6 +167,11 @@ impl CriptorClient {
             .as_secs() as i64;
         let new_attempts = (failed_attempts + 1).to_string();
         let _ = std::fs::write(&lock_file, format!("{}:{}", new_attempts, now));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&lock_file, std::fs::Permissions::from_mode(0o600));
+        }
     }
 
     fn clear_unlock_failure(&self) {
@@ -220,23 +226,21 @@ impl CriptorClient {
     }
 
     /// Verifies the master password without unlocking or replacing the active vault session.
-    /// The temporary engine is dropped immediately after the check.
     pub async fn verify_master_password(&self, password: SecretString) -> Result<bool, String> {
         self.check_unlock_lockout()?;
 
-        match CriptorEngine::unlock(&self.db_path, &password).await {
-            Ok(engine) => {
-                engine.close().await;
+        match CriptorEngine::verify_password(&self.db_path, &password).await {
+            Ok(true) => {
                 self.clear_unlock_failure();
                 Ok(true)
             }
-            Err(e) => {
-                let err_str = e.to_string();
-                if err_str.contains("Remote session detected") {
-                    return Err(err_str);
-                }
+            Ok(false) => {
                 self.record_unlock_failure();
                 Ok(false)
+            }
+            Err(e) => {
+                self.record_unlock_failure();
+                Err(e.to_string())
             }
         }
     }
@@ -274,7 +278,11 @@ impl CriptorClient {
         self.lock_vault();
 
         let salt_path = self.db_path.with_file_name("vault.salt");
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", self.db_path.display()));
+        let shm_path = std::path::PathBuf::from(format!("{}-shm", self.db_path.display()));
         let _ = std::fs::remove_file(&self.db_path);
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&shm_path);
         let _ = std::fs::remove_file(&salt_path);
 
         Ok(())

@@ -9,6 +9,12 @@ pub async fn init_db(pool: &SqlitePool) -> CriptorResult<()> {
         r"
         -- vault_meta was removed: the KDF salt is stored as `vault.salt` on the filesystem
         -- (see vault/authentication CriptorEngine::unlock). There is no salt in the DB.
+        --
+        -- Security note (C5): metadata columns (site, username, favicon_url, group_name,
+        -- PIN name, document title) are stored as plaintext SQL values and rely on
+        -- SQLCipher full-database encryption at rest. They are visible to code with an
+        -- unlocked DB handle. This is an explicit search/sort vs. metadata-confidentiality
+        -- tradeoff; changing it requires a schema migration and lookup/index strategy.
         CREATE TABLE IF NOT EXISTS accounts (
             id                  TEXT PRIMARY KEY,
             site                TEXT NOT NULL,

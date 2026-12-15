@@ -142,8 +142,10 @@ impl super::CriptorClient {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
         // Delete WAL/SHM files to prevent corruption
-        let _ = std::fs::remove_file(db_path.with_extension("bvda-wal"));
-        let _ = std::fs::remove_file(db_path.with_extension("bvda-shm"));
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        let shm_path = std::path::PathBuf::from(format!("{}-shm", db_path.display()));
+        let _ = std::fs::remove_file(wal_path);
+        let _ = std::fs::remove_file(shm_path);
 
         let src_salt = src
             .with_extension(format!(

@@ -6,7 +6,7 @@ use crate::crypto::secret::{SecretKey, SecretString};
 use crate::error::{CriptorError, CriptorResult};
 use crate::storage;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +29,34 @@ impl CriptorEngine {
                 );
                 true // Safer default: consider vault locked if we can't acquire the lock
             })
+    }
+
+    /// Verifies a password against an existing vault without mutating session state.
+    pub async fn verify_password(db_path: &Path, password: &SecretString) -> CriptorResult<bool> {
+        let salt_path = db_path.with_file_name("vault.salt");
+        if !salt_path.exists() || !db_path.exists() {
+            return Ok(false);
+        }
+
+        let salt = std::fs::read(&salt_path)
+            .map_err(|e| CriptorError::IoError(format!("Failed to read vault salt: {}", e)))?;
+        let key = crypto::derive_key(password, &salt)?;
+
+        let engine = match Self::open_encrypted(db_path, &key).await {
+            Ok(engine) => engine,
+            Err(CriptorError::Other(msg)) if msg.contains("SQLCipher is not correctly linked") => {
+                return Err(CriptorError::Other(msg));
+            }
+            Err(_) => return Ok(false),
+        };
+
+        // Validate the key with a read-only query; wrong keys fail to decrypt SQLCipher pages.
+        let verification = sqlx::query("SELECT count(*) FROM sqlite_master;")
+            .fetch_one(&engine.db)
+            .await;
+        engine.close().await;
+
+        Ok(verification.is_ok())
     }
 
     /// Unlocks the vault. Derives key from salt and password, then opens encrypted database.
@@ -172,6 +200,30 @@ impl CriptorEngine {
         SecretString::new(s)
     }
 
+    /// Restricts permissions on vault database files to owner-only access.
+    fn harden_db_permissions(db_path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o600);
+            let _ = std::fs::set_permissions(db_path, mode.clone());
+
+            // Harden SQLite WAL/SHM sidecar files when present.
+            let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+            let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+            if wal_path.exists() {
+                let _ = std::fs::set_permissions(&wal_path, mode.clone());
+            }
+            if shm_path.exists() {
+                let _ = std::fs::set_permissions(&shm_path, mode);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = db_path;
+        }
+    }
+
     /// Opens the database utilizing SQLCipher with the derived key.
     pub async fn open_encrypted(db_path: &Path, key: &SecretKey) -> CriptorResult<Self> {
         let url = format!("sqlite://{}?mode=rwc", db_path.to_string_lossy());
@@ -213,6 +265,8 @@ impl CriptorEngine {
                     .to_string(),
             ));
         }
+
+        Self::harden_db_permissions(db_path);
 
         Ok(Self {
             db: pool,
