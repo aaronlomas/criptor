@@ -1,5 +1,8 @@
 /target
 Cargo.lock
 AGENTS.md*
+.agents/
 ROADMAP.md*
 .codemap
+audit-criptor.md
+skills-lock.json
