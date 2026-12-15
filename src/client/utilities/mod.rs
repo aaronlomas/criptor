@@ -33,16 +33,31 @@ impl super::CriptorClient {
     }
 
     pub fn get_background_data_url(&self, filename: &str) -> Result<String, String> {
-        let path = self.app_data_dir().join(filename);
+        let requested = std::path::Path::new(filename);
+        let Some(name) = requested.file_name().and_then(|n| n.to_str()) else {
+            return Err("Invalid background filename.".to_string());
+        };
+        if name != filename || name.contains("..") {
+            return Err("Invalid background filename.".to_string());
+        }
+
+        let allowed = ["jpg", "jpeg", "png", "webp", "gif"];
+        let ext = std::path::Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if !allowed.contains(&ext.as_str()) {
+            return Err("Image format not supported. Use JPG, PNG, WEBP or GIF.".to_string());
+        }
+        if !name.to_lowercase().starts_with("background.") {
+            return Err("Invalid background filename.".to_string());
+        }
+
+        let path = self.app_data_dir().join(name);
 
         let bytes =
             std::fs::read(&path).map_err(|e| format!("Cannot read background image: {}", e))?;
-
-        let ext = std::path::Path::new(filename)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("jpeg")
-            .to_lowercase();
 
         let mime = match ext.as_str() {
             "png" => "image/png",
